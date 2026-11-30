@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/kudzutechnologies/analytics/forwarder-bs/authority"
 	"os"
 	"path/filepath"
 	"time"
@@ -76,17 +77,8 @@ func IssueGatewayBootstrap(c ForwarderConfig, eui string) (GatewayBootstrap, err
 	if e != nil {
 		return GatewayBootstrap{}, e
 	}
-	pub, e := x509.MarshalPKIXPublicKey(signer.Public())
-	if e != nil || string(pub) != string(issuer.RawSubjectPublicKeyInfo) || !issuer.IsCA || issuer.KeyUsage&x509.KeyUsageCertSign == 0 {
-		return GatewayBootstrap{}, fmt.Errorf("invalid issuer signing pair")
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(trust) {
-		return GatewayBootstrap{}, fmt.Errorf("invalid CA PEM")
-	}
-	inter := x509.NewCertPool()
-	inter.AppendCertsFromPEM(rest)
-	if _, e = issuer.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); e != nil {
+	limit, e := authority.Validate(trust, rest, issuer, signer)
+	if e != nil {
 		return GatewayBootstrap{}, e
 	}
 	private, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -98,8 +90,8 @@ func IssueGatewayBootstrap(c ForwarderConfig, eui string) (GatewayBootstrap, err
 		return GatewayBootstrap{}, e
 	}
 	until := time.Now().Add(certValidity)
-	if issuer.NotAfter.Before(until) {
-		until = issuer.NotAfter
+	if limit.Before(until) {
+		until = limit
 	}
 	leaf := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: id}, NotBefore: time.Now(), NotAfter: until, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	der, e := x509.CreateCertificate(rand.Reader, leaf, issuer, &private.PublicKey, signer)

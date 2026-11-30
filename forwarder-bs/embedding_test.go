@@ -257,3 +257,24 @@ func TestShutdownReportsUndrainedTelemetry(t *testing.T) {
 		t.Fatal("expected retained telemetry")
 	}
 }
+
+func TestRotationInvalidatesOnlyChangedAdmissions(t *testing.T) {
+	p := &WSProxy{root: context.Background(), auth: &gatewayRegistry{}, routes: map[string]string{}, sessions: &sessionRegistry{}}
+	p.config = &WSProxyConfig{liveAuthorizations: true}
+	f := &Forwarder{proxy: p}
+	entries := []GatewayAuthorization{{Router: "0000000000000001", IngressToken: "one"}, {Router: "0000000000000002", IngressToken: "two"}}
+	if err := f.ReplaceGatewayAuthorizations(entries); err != nil {
+		t.Fatal(err)
+	}
+	first, second := p.lifetimes[entries[0].Router], p.lifetimes[entries[1].Router]
+	entries[0].TCAuth = "Bearer replacement"
+	if err := f.ReplaceGatewayAuthorizations(entries); err != nil {
+		t.Fatal(err)
+	}
+	if first.ctx.Err() == nil || second.ctx.Err() != nil {
+		t.Fatal("incorrect admission cancellation")
+	}
+	if p.setAuthorizedRoute(first.ctx, entries[0].Router, "stale") {
+		t.Fatal("installed a revoked route")
+	}
+}

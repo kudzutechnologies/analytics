@@ -3,9 +3,11 @@ package forwarderbs
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
@@ -15,6 +17,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type cupsRequest struct {
@@ -163,8 +166,6 @@ func (p *WSProxy) validateManagedCUPS() error {
 	return err
 }
 func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
-	p.authMu.RLock()
-	defer p.authMu.RUnlock()
 	if p.config.CUPSMode != "managed" || r.Method != http.MethodPost || r.URL.Path != "/update-info" {
 		http.NotFound(w, r)
 		return
@@ -178,6 +179,8 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		instanceLogger(p.config.Logger).Warnf("%sCUPS failed status=%d reason=%s", gatewayLogPrefix(id), status, reason)
 		http.Error(w, reason, status)
 	}
+	deadline := http.NewResponseController(w)
+	_ = deadline.SetReadDeadline(time.Now().Add(wsHandshakeTimeout))
 	var incoming cupsRequest
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
 	if err := dec.Decode(&incoming); err != nil {
@@ -189,18 +192,39 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		reject(400, "trailing request data")
 		return
 	}
+	_ = deadline.SetReadDeadline(time.Time{})
 	claimed, err := parseRouterJSON(incoming.Router)
 	if err != nil {
 		reject(400, "invalid router")
 		return
 	}
-	id, err = p.authorize(r, claimed)
+	id, life, registry, err := p.authorizeRequest(r, claimed)
 	if err != nil {
 		id = "?"
 		reject(403, "gateway authorization rejected")
 		return
 	}
 	store := p.config.CertStore
+	var admitted GatewayRecord
+	var issued *tls.Certificate
+	if p.config.liveAuthorizations {
+		admitted, err = store.Persistence.Load(life, id)
+		if err != nil {
+			reject(403, "gateway credentials unavailable")
+			return
+		}
+		pair, e := tls.X509KeyPair(admitted.Client.Cert, admitted.Client.Key)
+		if e != nil {
+			reject(403, "gateway credentials unavailable")
+			return
+		}
+		digest := sha256.Sum256(pair.Certificate[0])
+		if registry.pins[hex.EncodeToString(digest[:])] != id {
+			reject(403, "gateway credentials changed")
+			return
+		}
+		issued = &pair
+	}
 	state := store.cupsState(id)
 	base, err := url.Parse(p.config.ConnectURI)
 	if err != nil {
@@ -248,14 +272,14 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	transport := &http.Transport{TLSClientConfig: conf, MaxIdleConns: 1, MaxIdleConnsPerHost: 1}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: httpClientTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	ctx, cancel := context.WithTimeout(p.root, httpClientTimeout)
+	ctx, cancel := context.WithTimeout(life, httpClientTimeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(body))
 	if err != nil {
 		reject(502, "invalid upstream request")
 		return
 	}
-	request.Header = p.upstreamHeaders(id, "cups", r.Header)
+	request.Header = p.upstreamHeaders(registry, id, "cups", r.Header)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept-Encoding", "identity")
 	response, err := client.Do(request)
@@ -301,7 +325,7 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if parsed.TcURI != "" {
 		state.TcURI = parsed.TcURI
-		p.setRoute(id, "")
+		p.setAuthorizedRoute(life, id, "")
 	}
 	for _, blob := range [][]byte{parsed.CupsCred, parsed.TcCred} {
 		if len(blob) > 0 {
@@ -321,11 +345,19 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	if parsed.CupsURI != "" || parsed.TcURI != "" {
 		patch.State = &state
 	}
-	if err = patchRecord(r.Context(), store.Persistence, id, patch); err != nil {
+	if issued != nil {
+		applyPatch(&admitted, patch)
+		_, err = store.Persistence.Save(ctx, admitted, admitted.Revision)
+	} else {
+		err = patchRecord(ctx, store.Persistence, id, patch)
+	}
+	if err != nil {
 		reject(500, "cannot persist gateway record")
 		return
 	}
-	issued, err := store.GetOrCreateClientCert(id)
+	if issued == nil {
+		issued, err = store.GetOrCreateClientCert(id)
+	}
 	if err != nil {
 		reject(500, "cannot load station credentials")
 		return
@@ -360,6 +392,9 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	prefix, err := BuildCupsResponseFull(cupsURI, tcUpdate, cupsCred, tcCred, trailer)
 	if err != nil {
 		reject(500, "cannot encode CUPS update")
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")

@@ -145,7 +145,7 @@ func TestCUPSPollIsIdempotentAndStoresPurposeTokens(t *testing.T) {
 	if !before.ModTime().Equal(after.ModTime()) {
 		t.Fatal("unchanged poll rewrote client certificate")
 	}
-	if got := p.upstreamHeaders("0102030405060708", "tc", nil).Get("Authorization"); got != "Bearer tc-token" {
+	if got := p.upstreamHeaders(p.auth, "0102030405060708", "tc", nil).Get("Authorization"); got != "Bearer tc-token" {
 		t.Fatalf("TC got wrong token: %q", got)
 	}
 }

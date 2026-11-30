@@ -89,8 +89,9 @@ type WSProxy struct {
 	root      context.Context
 	cancel    context.CancelFunc
 
-	authMu sync.RWMutex
-	auth   *gatewayRegistry
+	authMu    sync.RWMutex
+	lifetimes map[string]gatewayLifetime
+	auth      *gatewayRegistry
 
 	config   *WSProxyConfig
 	server   *http.Server
@@ -473,8 +474,6 @@ func (p *WSProxy) Start() error {
 
 // handleRouterInfo handles the discovery phase: forward request to LNS, rewrite uri in response to point to proxy.
 func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
-	p.authMu.RLock()
-	defer p.authMu.RUnlock()
 	if !p.admit(w) {
 		return
 	}
@@ -496,7 +495,7 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 		_ = gateway.WriteJSON(map[string]string{"error": "invalid router identity"})
 		return
 	}
-	id, err := p.authorize(r, req.Router)
+	id, life, registry, err := p.authorizeRequest(r, req.Router)
 	if err != nil {
 		instanceLogger(p.config.Logger).Warn("LNS discovery gateway authorization rejected")
 		_ = gateway.WriteJSON(map[string]string{"error": "gateway authorization rejected"})
@@ -537,10 +536,10 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(p.root, wsHandshakeTimeout)
+	ctx, cancel := context.WithTimeout(life, wsHandshakeTimeout)
 	defer cancel()
 	instanceLogger(p.config.Logger).Infof("%sLNS discovery connecting origin=%s", gatewayLogPrefix(id), upstreamLogOrigin(discovery))
-	upstream, err := p.config.dialContextWithRedirects(ctx, dialer, discovery, p.upstreamHeaders(id, "tc", r.Header))
+	upstream, err := p.config.dialContextWithRedirects(ctx, dialer, discovery, p.upstreamHeaders(registry, id, "tc", r.Header))
 	if err != nil {
 		var handshake *upstreamHandshakeError
 		if errors.As(err, &handshake) && handshake.status == http.StatusNotFound {
@@ -552,7 +551,7 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			instanceLogger(p.config.Logger).Infof("%sLNS discovery returned HTTP 404; using configured data endpoint", gatewayLogPrefix(id))
-			p.setRoute(id, "")
+			p.setAuthorizedRoute(life, id, "")
 			_ = gateway.WriteJSON(RouterInfoResponse{Router: gatewayIDToEUIFormat(id), URI: appendRouterQuery(p.publicURI(), id)})
 		} else {
 			instanceLogger(p.config.Logger).Warnf("%sLNS discovery failed reason=%s", gatewayLogPrefix(id), upstreamFailureReason(err))
@@ -561,6 +560,8 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer upstream.Close()
+	stop := context.AfterFunc(life, func() { upstream.Close(); gateway.Close() })
+	defer stop()
 	_ = upstream.SetWriteDeadline(time.Now().Add(writeWait))
 	_ = upstream.SetReadDeadline(time.Now().Add(wsHandshakeTimeout))
 	upstream.SetReadLimit(maxMessageSize)
@@ -581,7 +582,7 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if info.Error != "" {
 		instanceLogger(p.config.Logger).Warnf("%sLNS discovery rejected by upstream", gatewayLogPrefix(id))
-		p.setRoute(id, "")
+		p.setAuthorizedRoute(life, id, "")
 		_ = gateway.WriteMessage(websocket.TextMessage, response)
 		return
 	}
@@ -590,7 +591,9 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 		_ = gateway.WriteJSON(map[string]string{"error": "unapproved discovery endpoint"})
 		return
 	}
-	p.setRoute(id, info.URI)
+	if !p.setAuthorizedRoute(life, id, info.URI) {
+		return
+	}
 	instanceLogger(p.config.Logger).Infof("%sLNS discovery assigned origin=%s", gatewayLogPrefix(id), upstreamLogOrigin(info.URI))
 	info.Router = gatewayIDToEUIFormat(id)
 	info.URI = appendRouterQuery(p.publicURI(), id)
@@ -620,14 +623,7 @@ func (p *WSProxy) handleDataConnection(w http.ResponseWriter, r *http.Request) {
 		p.handleHTTPProxy(w, r)
 		return
 	}
-	p.authMu.RLock()
-	handshake := true
-	defer func() {
-		if handshake {
-			p.authMu.RUnlock()
-		}
-	}()
-	id, err := p.authorize(r, r.URL.Query().Get("router"))
+	id, life, registry, err := p.authorizeRequest(r, r.URL.Query().Get("router"))
 	if err != nil {
 		instanceLogger(p.config.Logger).Warn("LNS data gateway authorization rejected")
 		http.Error(w, "gateway authorization rejected", http.StatusForbidden)
@@ -674,10 +670,10 @@ func (p *WSProxy) handleDataConnection(w http.ResponseWriter, r *http.Request) {
 	} else {
 		dialer.Subprotocols = websocket.Subprotocols(r)
 	}
-	ctx, cancel := context.WithTimeout(p.root, wsHandshakeTimeout)
+	ctx, cancel := context.WithTimeout(life, wsHandshakeTimeout)
 	defer cancel()
 	instanceLogger(p.config.Logger).Infof("%sLNS data connecting origin=%s", gatewayLogPrefix(id), upstreamLogOrigin(uri))
-	upstream, err := p.config.dialContextWithRedirects(ctx, dialer, uri, p.upstreamHeaders(id, "tc", r.Header))
+	upstream, err := p.config.dialContextWithRedirects(ctx, dialer, uri, p.upstreamHeaders(registry, id, "tc", r.Header))
 	if err != nil {
 		instanceLogger(p.config.Logger).Warnf("%sLNS data connection failed reason=%s", gatewayLogPrefix(id), upstreamFailureReason(err))
 		http.Error(w, "upstream handshake failed", 502)
@@ -696,13 +692,21 @@ func (p *WSProxy) handleDataConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	connection := &session{started: time.Now(), gatewayKey: id, gatewayConn: gateway, upstreamConn: upstream, config: p.config, events: p.config.Events, done: make(chan struct{})}
-	if !p.sessions.Add(id, connection) {
+	p.authMu.RLock()
+	var old *session
+	admitted := false
+	if life.Err() == nil {
+		old, admitted = p.sessions.replace(id, connection)
+	}
+	p.authMu.RUnlock()
+	if old != nil {
+		old.close()
+	}
+	if !admitted {
 		connection.close()
 		return
 	}
 	instanceLogger(p.config.Logger).Infof("%sLNS data connected origin=%s", gatewayLogPrefix(id), upstreamLogOrigin(uri))
-	handshake = false
-	p.authMu.RUnlock()
 	// Admission limits pending handshakes, not the lifetime of established sessions.
 	p.release()
 	released = true
@@ -925,4 +929,14 @@ func (p *WSProxy) TLSConfig() *tls.Config {
 		return nil
 	}
 	return &tls.Config{Certificates: []tls.Certificate{c}, ClientAuth: tls.RequestClientCert, MinVersion: tls.VersionTLS12}
+}
+
+func (p *WSProxy) setAuthorizedRoute(life context.Context, id, uri string) bool {
+	p.authMu.RLock()
+	defer p.authMu.RUnlock()
+	if life.Err() != nil {
+		return false
+	}
+	p.setRoute(id, uri)
+	return true
 }

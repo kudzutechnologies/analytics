@@ -2,6 +2,7 @@ package forwarderbs
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
@@ -274,38 +275,59 @@ func (r *gatewayRegistry) authorize(req *http.Request, claimed string, store *Ce
 	}
 	return id, nil
 }
-func (p *WSProxy) authorize(req *http.Request, claimed string) (string, error) {
-	id, e := p.authorizeIdentity(req, claimed)
+
+// admission snapshots immutable credentials. Its lifetime ends on rotation or revocation.
+func (p *WSProxy) authorizeRequest(req *http.Request, claimed string) (string, context.Context, *gatewayRegistry, error) {
+	p.authMu.RLock()
+	registry := p.auth
+	p.authMu.RUnlock()
+
+	id, e := p.authorizeIdentity(registry, req, claimed)
 	if e != nil {
-		return "", e
+		return "", nil, nil, e
 	}
 	if s := p.config.CertStore; s != nil && s.Persistence != nil {
 		_, e = s.Persistence.Load(req.Context(), id)
 		if e != nil && !errors.Is(e, ErrNotFound) {
-			return "", e
+			return "", nil, nil, e
 		}
 	}
-	return id, nil
-}
-func (p *WSProxy) authorizeIdentity(req *http.Request, claimed string) (string, error) {
-	if p.auth != nil {
-		if p.config.liveAuthorizations {
-			return p.auth.authorize(req, claimed, nil)
+	ctx := p.root
+	if p.config.liveAuthorizations {
+		p.authMu.RLock()
+		defer p.authMu.RUnlock()
+		if registry.gateways[id] != p.auth.gateways[id] {
+			return "", nil, nil, errors.New("authorization changed")
 		}
-		return p.auth.authorize(req, claimed, p.config.CertStore)
+		ctx = p.lifetimes[id].ctx
+	}
+	return id, ctx, registry, nil
+}
+
+type gatewayLifetime struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (p *WSProxy) authorizeIdentity(registry *gatewayRegistry, req *http.Request, claimed string) (string, error) {
+	if registry != nil {
+		if p.config.liveAuthorizations {
+			return registry.authorize(req, claimed, nil)
+		}
+		return registry.authorize(req, claimed, p.config.CertStore)
 	}
 	if claimed == "" {
 		claimed = p.config.LocalRouter
 	}
 	return ParseGatewayID(claimed)
 }
-func (p *WSProxy) upstreamHeaders(id, purpose string, in http.Header) http.Header {
+func (p *WSProxy) upstreamHeaders(registry *gatewayRegistry, id, purpose string, in http.Header) http.Header {
 	h := make(http.Header)
-	if p.auth == nil {
+	if registry == nil {
 		if v := in.Get("Authorization"); v != "" {
 			h.Set("Authorization", v)
 		}
-	} else if entry := p.auth.gateways[id]; entry != nil {
+	} else if entry := registry.gateways[id]; entry != nil {
 		v := entry.tcAuth
 		if purpose == "cups" {
 			v = entry.cupsAuth
@@ -480,16 +502,36 @@ func (f *Forwarder) ReplaceGatewayAuthorizations(records []GatewayAuthorization)
 		}
 	}
 	p.authMu.Lock()
-	defer p.authMu.Unlock()
+	var closing []*session
+	if p.lifetimes == nil {
+		p.lifetimes = make(map[string]gatewayLifetime)
+	}
 	old := p.auth
 	p.auth = next
 	for id, entry := range old.gateways {
 		if !reflect.DeepEqual(entry, next.gateways[id]) {
+			if life, ok := p.lifetimes[id]; ok {
+				life.cancel()
+				delete(p.lifetimes, id)
+			}
 			p.setRoute(id, "")
 			if s, ok := p.sessions.Get(id); ok {
-				s.close()
+				closing = append(closing, s)
 			}
 		}
+	}
+	for id, entry := range next.gateways {
+		if _, ok := p.lifetimes[id]; ok {
+			next.gateways[id] = old.gateways[id]
+			continue
+		}
+		ctx, cancel := context.WithCancel(p.root)
+		p.lifetimes[id] = gatewayLifetime{ctx, cancel}
+		next.gateways[id] = entry
+	}
+	p.authMu.Unlock()
+	for _, s := range closing {
+		s.close()
 	}
 	return nil
 }

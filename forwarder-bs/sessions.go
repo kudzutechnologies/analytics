@@ -15,23 +15,20 @@ type sessionRegistry struct {
 	closed   bool
 }
 
-func (r *sessionRegistry) Add(id string, s *session) bool {
+func (r *sessionRegistry) replace(id string, s *session) (*session, bool) {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return false
+		return nil, false
 	}
 	old := r.items[id]
 	if old == nil && len(r.items) >= r.capacity {
 		r.mu.Unlock()
-		return false
+		return nil, false
 	}
 	r.items[id] = s
 	r.mu.Unlock()
-	if old != nil {
-		old.close()
-	}
-	return true
+	return old, true
 }
 func (r *sessionRegistry) Get(id string) (*session, bool) {
 	r.mu.Lock()
