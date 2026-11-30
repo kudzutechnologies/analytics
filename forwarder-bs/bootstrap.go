@@ -144,7 +144,15 @@ func ExportGatewayBootstrap(c ForwarderConfig) error {
 			return e
 		}
 	}
+	registryPath := c.GatewayAuthFile
+	if registryPath == "" {
+		registryPath = "gateways.json"
+	}
+	if e = registerGatewayBootstrap(registryPath, b); e != nil {
+		return fmt.Errorf("register bootstrap gateway: %w", e)
+	}
 	ok = true
 	fmt.Printf("Bootstrap: %s\nSHA256: %s\n", dir, b.Pin)
+	fmt.Printf("Gateway authorization: %s\n", registryPath)
 	return nil
 }

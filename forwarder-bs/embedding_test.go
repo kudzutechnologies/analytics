@@ -92,6 +92,7 @@ func TestBootstrapExportAndParsing(t *testing.T) {
 	c.CertsCAKey = filepath.Join(store.IssuerConfig.CertsDir, "ca.key")
 	c.BootstrapGW = "01-02-03-04-05-06-07-08"
 	c.BootstrapDir = filepath.Join(t.TempDir(), "bootstrap")
+	c.GatewayAuthFile = filepath.Join(t.TempDir(), "gateways.json")
 	if e = ExportGatewayBootstrap(c); e != nil {
 		t.Fatal(e)
 	}
@@ -228,5 +229,31 @@ func TestEmbeddedLifecycle(t *testing.T) {
 		if e = f.Start(context.Background()); e == nil {
 			t.Fatal("restarted stopped instance")
 		}
+	}
+}
+
+func TestShutdownReportsUndrainedTelemetry(t *testing.T) {
+	c := DefaultForwarderConfig()
+	c.ConnectURI = "ws://127.0.0.1:1"
+	c.GatewayId = "fixture"
+	f, err := New(c, Dependencies{Analytics: discardAnalytics{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the sender offline while retaining a real queued metrics batch.
+	f.analytics.backend = nil
+	if !f.analytics.queue.add("0102030405060708", &api.AnalyticsMetrics{GatewayEui: []byte{1, 2, 3, 4, 5, 6, 7, 8}, Uplinks: []*api.AnalyticsUplink{{Size: 1}}}, true) {
+		t.Fatal("batch was not queued")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err = f.Shutdown(ctx); !errors.Is(err, ErrAnalyticsDrainIncomplete) {
+		t.Fatalf("undrained queue lost its error classification: %v", err)
+	}
+	if err = f.Shutdown(context.Background()); !errors.Is(err, ErrAnalyticsDrainIncomplete) {
+		t.Fatalf("repeated shutdown changed its result: %v", err)
+	}
+	if f.DeliveryStats().Messages == 0 {
+		t.Fatal("expected retained telemetry")
 	}
 }

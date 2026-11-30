@@ -3,6 +3,7 @@ package forwarderbs
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"github.com/kudzutechnologies/analytics/api"
 	"github.com/kudzutechnologies/analytics/client"
@@ -12,6 +13,10 @@ import (
 	"sync"
 	"time"
 )
+
+// ErrAnalyticsDrainIncomplete means shutdown left buffered telemetry undelivered.
+// The CLI reports this condition with exit status 2.
+var ErrAnalyticsDrainIncomplete = errors.New("analytics drain incomplete")
 
 type AnalyticsTransport interface {
 	ConnectContext(context.Context) error
@@ -187,8 +192,12 @@ func (f *Forwarder) Shutdown(ctx context.Context) error {
 			defer f.debugFile.Close()
 		}
 		f.shutdownErr = f.proxy.Shutdown(ctx)
-		if !f.analytics.Stop(ctx) && f.shutdownErr == nil {
-			f.shutdownErr = fmt.Errorf("analytics drain incomplete")
+		if !f.analytics.Stop(ctx) {
+			if f.shutdownErr != nil {
+				f.shutdownErr = fmt.Errorf("%w (proxy shutdown: %v)", ErrAnalyticsDrainIncomplete, f.shutdownErr)
+			} else {
+				f.shutdownErr = ErrAnalyticsDrainIncomplete
+			}
 		}
 		f.logDeliveryStatus("stopped")
 	})

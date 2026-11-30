@@ -72,6 +72,10 @@ func runMain() int {
 		log.SetOutput(f)
 	}
 	f, e := bs.New(c, bs.Dependencies{})
+	if errors.Is(e, bs.ErrNoAuthorizedGateways) {
+		log.Warn(e)
+		return 0
+	}
 	if e != nil {
 		log.Error(e)
 		return 1
@@ -80,6 +84,9 @@ func runMain() int {
 	defer stop()
 	if e = f.Run(ctx); e != nil {
 		log.Error(e)
+		if errors.Is(e, bs.ErrAnalyticsDrainIncomplete) {
+			return 2
+		}
 		return 1
 	}
 	return 0

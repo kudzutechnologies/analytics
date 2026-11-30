@@ -19,6 +19,42 @@ import (
 	"time"
 )
 
+// ErrNoAuthorizedGateways indicates that shared mode has no configured gateways.
+// Callers may treat this as a setup condition rather than a startup failure.
+var ErrNoAuthorizedGateways = errors.New("gateway authorization registry is empty; add a gateway and restart")
+
+// createEmptyGatewayRegistry publishes a complete private manifest without
+// replacing an existing file, including one created concurrently.
+func createEmptyGatewayRegistry(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".gateways-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.WriteString(`{
+  "version": 1,
+  "gateways": []
+}
+`); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = os.Link(f.Name(), path); os.IsExist(err) {
+		return nil
+	}
+	return err
+}
+
 type gatewayAccess struct {
 	Router           string   `json:"router"`
 	Pins             []string `json:"client_cert_sha256"`
@@ -69,8 +105,20 @@ func readAuthFile(path, base string) (string, error) {
 	}
 	return token, nil
 }
-func loadGatewayRegistry(path string) (*gatewayRegistry, error) {
+
+type gatewayManifest struct {
+	Version  int              `json:"version"`
+	Gateways []*gatewayAccess `json:"gateways"`
+}
+
+func readGatewayManifest(path string) (*gatewayManifest, error) {
 	f, e := os.Open(path)
+	if os.IsNotExist(e) && path != "" {
+		if e = createEmptyGatewayRegistry(path); e != nil {
+			return nil, fmt.Errorf("create gateway authorization manifest: %w", e)
+		}
+		f, e = os.Open(path)
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -78,10 +126,7 @@ func loadGatewayRegistry(path string) (*gatewayRegistry, error) {
 	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
 		return nil, fmt.Errorf("authorization manifest must be a regular file of at most 1 MiB")
 	}
-	var input struct {
-		Version  int              `json:"version"`
-		Gateways []*gatewayAccess `json:"gateways"`
-	}
+	var input gatewayManifest
 	dec := json.NewDecoder(io.LimitReader(f, 1<<20))
 	dec.DisallowUnknownFields()
 	if e = dec.Decode(&input); e != nil {
@@ -91,8 +136,23 @@ func loadGatewayRegistry(path string) (*gatewayRegistry, error) {
 	if dec.Decode(&extra) != io.EOF {
 		return nil, fmt.Errorf("trailing authorization data")
 	}
-	if input.Version != 1 || len(input.Gateways) == 0 || len(input.Gateways) > 4096 {
+	if input.Version != 1 || len(input.Gateways) > 4096 {
 		return nil, fmt.Errorf("invalid gateway authorization manifest")
+	}
+	return &input, nil
+}
+
+func loadGatewayRegistry(path string) (*gatewayRegistry, error) {
+	manifest, err := readGatewayManifest(path)
+	if err != nil {
+		return nil, err
+	}
+	return registryFromManifest(manifest, path)
+}
+
+func registryFromManifest(input *gatewayManifest, path string) (*gatewayRegistry, error) {
+	if len(input.Gateways) == 0 {
+		return nil, fmt.Errorf("%s: %w", path, ErrNoAuthorizedGateways)
 	}
 	r := &gatewayRegistry{gateways: make(map[string]*gatewayAccess), pins: make(map[string]string)}
 	for _, entry := range input.Gateways {
@@ -311,6 +371,9 @@ type GatewayAuthorization struct {
 }
 
 func registryFromRecords(records []GatewayAuthorization) (*gatewayRegistry, error) {
+	if len(records) == 0 {
+		return nil, ErrNoAuthorizedGateways
+	}
 	r := &gatewayRegistry{gateways: map[string]*gatewayAccess{}, pins: map[string]string{}}
 	for _, v := range records {
 		id, e := ParseGatewayID(v.Router)
@@ -347,4 +410,49 @@ func registryFromRecords(records []GatewayAuthorization) (*gatewayRegistry, erro
 		r.gateways[id] = a
 	}
 	return r, nil
+}
+
+// registerGatewayBootstrap adds ingress proof without replacing existing pins or
+// changing token file settings. Publish the manifest only after full validation.
+func registerGatewayBootstrap(path string, b GatewayBootstrap) error {
+	manifest, err := readGatewayManifest(path)
+	if err != nil {
+		return err
+	}
+	var match *gatewayAccess
+	for _, entry := range manifest.Gateways {
+		if entry != nil && NormalizeGatewayID(entry.Router) == b.EUI {
+			match = entry
+			break
+		}
+	}
+	if match == nil {
+		match = &gatewayAccess{Router: b.EUI}
+		manifest.Gateways = append(manifest.Gateways, match)
+	}
+	found := false
+	for _, pin := range match.Pins {
+		if strings.EqualFold(pin, b.Pin) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		match.Pins = append(match.Pins, b.Pin)
+	}
+	if len(manifest.Gateways) > 4096 {
+		return fmt.Errorf("too many authorized gateways")
+	}
+	if _, err = registryFromManifest(manifest, path); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	if len(raw) > 1<<20 {
+		return fmt.Errorf("authorization manifest exceeds 1 MiB")
+	}
+	return atomicCredentialWrite(path, raw)
 }

@@ -74,7 +74,7 @@ Signatures below describe the primary embedding API. Run
 | API | Behavior |
 |---|---|
 | `DefaultForwarderConfig() ForwarderConfig` | Returns default resource, timeout, endpoint, and proxy settings. |
-| `New(ForwarderConfig, Dependencies) (*Forwarder, error)` | Validates configuration and constructs the proxy and analytics collector without starting workers or a listener. May read configured files and open an explicitly configured debug dump. |
+| `New(ForwarderConfig, Dependencies) (*Forwarder, error)` | Validates configuration and constructs the proxy and analytics collector without starting workers or a listener. May read configured files, initialize a missing authorization manifest, and open an explicitly configured debug dump. |
 | `(*Forwarder).Run(context.Context) error` | Starts workers and an owned HTTP/TLS listener; cancellation or a server error triggers shutdown. |
 | `(*Forwarder).Start(context.Context) error` | Starts workers and context monitoring for a host-owned HTTP server. The first successful call supplies the lifetime context. |
 | `(*Forwarder).Handler() http.Handler` | Returns the discovery, data, and managed CUPS handler. |
@@ -82,7 +82,10 @@ Signatures below describe the primary embedding API. Run
 | `(*Forwarder).Shutdown(context.Context) error` | Idempotently closes proxy sessions and drains analytics within the supplied deadline. Does not stop a host-owned server. |
 | `(*Forwarder).DeliveryStats() DeliveryStats` | Returns queue retention, drop, and analytics failure counters. |
 
-Instances cannot restart after shutdown. Queue retention is memory-only: process
+Instances cannot restart after shutdown. `Shutdown` and `Run` return
+`ErrAnalyticsDrainIncomplete` when buffered telemetry could not be drained;
+check it with `errors.Is`. The CLI maps this condition to exit status 2.
+Queue retention is memory-only: process
 exit or a shutdown deadline can lose pending telemetry. Ambiguous RPC results can
 produce duplicates. These counters do not establish that radio traffic reached
 the LNS.
@@ -122,6 +125,12 @@ flag generation. No CA is generated implicitly.
 and purpose-specific `TCAuth` / `CUPSAuth` headers. Inline token/header values must
 include the intended authorization scheme, such as `Bearer `. Pins and ingress
 tokens must uniquely identify gateways.
+
+Shared-mode construction returns `ErrNoAuthorizedGateways` when its authorization
+registry is empty, including an empty inline slice. A missing configured manifest
+is initialized privately with version 1 and an empty gateway array. Embedded
+callers can handle this condition with `errors.Is`; the CLI warns and exits with
+status 0. Invalid manifests and filesystem failures remain errors.
 
 The reusable parsing helpers do not execute CLI actions or exit the process:
 
@@ -199,7 +208,13 @@ material is unavailable. Existing runtime credentials remain usable without it.
 `ExportGatewayBootstrap` uses `BootstrapGW` and `BootstrapDir`, defaulting the root
 to `./bootstrap`. It writes `cups.trust`, `cups.crt`, and `cups.key` beneath the
 canonical EUI directory and prints its location and pin. It refuses an existing
-output directory and does not change authorization or runtime persistence.
+output directory. Export also adds the certificate pin to the manifest selected
+by `GatewayAuthFile` (default `./gateways.json` for export). Missing manifests are
+created. Existing gateways, pins, and token settings are preserved; an existing
+gateway receives the additional pin. Invalid manifests fail export, and newly
+created credential files are cleaned up on registration failure. Runtime gateway
+records are not changed. Run manifest edits sequentially and restart a running
+proxy to load the new authorization.
 The trust file copies the supplied CA PEM. See the [CLI bootstrap guide](cli/README.md#export-gateway-bootstrap-credentials)
 for the command-line equivalent.
 

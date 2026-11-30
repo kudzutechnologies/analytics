@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -122,5 +123,73 @@ func TestRegistryRejectsNullEntry(t *testing.T) {
 	}
 	if _, err := loadGatewayRegistry(path); err == nil {
 		t.Fatal("null registry entry accepted")
+	}
+}
+
+func TestMissingGatewayRegistryCreatesEmptyManifest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config", "gateways.json")
+	if _, err := loadGatewayRegistry(path); !errors.Is(err, ErrNoAuthorizedGateways) {
+		t.Fatalf("expected empty registry: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Version  int               `json:"version"`
+		Gateways []json.RawMessage `json:"gateways"`
+	}
+	if err = json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Version != 1 || manifest.Gateways == nil || len(manifest.Gateways) != 0 {
+		t.Fatalf("unexpected manifest: %s", raw)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0600 {
+		t.Fatalf("permissions: %v", st.Mode())
+	}
+	if _, err = loadGatewayRegistry(path); !errors.Is(err, ErrNoAuthorizedGateways) {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(raw) {
+		t.Fatalf("existing manifest changed: %v", err)
+	}
+}
+func TestEmptyRegistryAndInvalidManifestAreDistinct(t *testing.T) {
+	for _, body := range []string{`{"version":1,"gateways":[]}`, `{"version":2,"gateways":[]}`, `invalid`, `{"version":1,"gateways":[null]}`} {
+		path := filepath.Join(t.TempDir(), "gateways.json")
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadGatewayRegistry(path)
+		if err == nil {
+			t.Fatal("expected rejection")
+		}
+		wantEmpty := body == `{"version":1,"gateways":[]}`
+		if errors.Is(err, ErrNoAuthorizedGateways) != wantEmpty {
+			t.Fatalf("%s: %v", body, err)
+		}
+	}
+	if _, err := registryFromRecords([]GatewayAuthorization{}); !errors.Is(err, ErrNoAuthorizedGateways) {
+		t.Fatal(err)
+	}
+}
+func TestRegistryCreationPreservesExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateways.json")
+	body := []byte(`{"version":1,"gateways":[{"router":"0102030405060708"}]}`)
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := createEmptyGatewayRegistry(path); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(body) {
+		t.Fatalf("existing file replaced: %v", err)
 	}
 }

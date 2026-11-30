@@ -45,7 +45,12 @@ server-side=true
 Supply the same analytics credentials and upstream settings as in local mode.
 `server-side` controls analytics platform identity handling; `proxy-mode`
 controls ingress authorization. The registry is loaded at startup; restart to
-apply changes. It accepts at most 4096 gateways and 1 MiB of JSON:
+apply changes. If the configured file is missing, the proxy creates a private
+(`0600`) manifest containing `{"version":1,"gateways":[]}`. An empty registry
+produces a warning and exits successfully (status 0) without starting the proxy;
+add an authorized gateway and restart. Malformed manifests and file access
+failures remain startup errors. Existing files are never replaced during
+initialization. The manifest accepts at most 4096 gateways and 1 MiB of JSON:
 
 ```json
 {
@@ -225,8 +230,19 @@ kudzu-forwarder-bs --config=proxy.conf --bootstrap-gw=24E124FFFEF37B09
 
 This exports `bootstrap/24e124fffef37b09/cups.trust`, `cups.crt`, and `cups.key`.
 Override the root with `--bootstrap-dir` / `BOOTSTRAP_DIR` / `bootstrap-dir`.
-The trust file copies the configured CA PEM. The command reports the certificate
-SHA-256 pin for explicit gateway authorization; it does not edit the manifest or
-runtime store. Existing output directories are refused. No network connection or
-analytics credentials are needed for this command. Without signing material,
+The trust file copies the configured CA PEM. The command adds the certificate
+SHA-256 pin to `gateway-auth-file`, creating that manifest if needed. Without that setting, export uses `./gateways.json`.
+Existing gateways, certificate pins, and token settings are preserved. It reports
+the output location, pin, and manifest path. Restart a running proxy to apply the
+updated registry, and run manifest-editing commands sequentially. Runtime records
+are not changed. Existing output directories are refused. Invalid manifests fail
+the command; registration failures remove the newly exported credential files.
+No network connection or analytics credentials are needed for this command. Without signing material,
 existing runtime credentials can still be used, but issuance is disabled.
+
+## Exit status
+
+- `0`: normal shutdown or a setup-only empty-registry warning.
+- `1`: configuration, startup, or other runtime failure.
+- `2`: shutdown finished with buffered analytics still undelivered, such as when
+  the backend is unavailable and the drain deadline expires.
