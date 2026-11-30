@@ -5,9 +5,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -276,5 +278,31 @@ func TestRotationInvalidatesOnlyChangedAdmissions(t *testing.T) {
 	}
 	if p.setAuthorizedRoute(first.ctx, entries[0].Router, "stale") {
 		t.Fatal("installed a revoked route")
+	}
+}
+
+func TestLiveAdmissionUsesCurrentRecord(t *testing.T) {
+	id := "0102030405060708"
+	leaf := &x509.Certificate{Raw: []byte("original"), NotAfter: time.Now().Add(time.Hour)}
+	digest := sha256.Sum256(leaf.Raw)
+	records := &memoryPersistence{records: map[string]GatewayRecord{}}
+	p := &WSProxy{root: context.Background(), config: &WSProxyConfig{liveAuthorizations: true, CertStore: &CertStore{Persistence: records}}, auth: &gatewayRegistry{}, routes: map[string]string{}, sessions: &sessionRegistry{}}
+	if err := (&Forwarder{proxy: p}).ReplaceGatewayAuthorizations([]GatewayAuthorization{{Router: id, Pins: []string{hex.EncodeToString(digest[:])}}}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "https://gateway.test", nil)
+	req.TLS.PeerCertificates = []*x509.Certificate{leaf}
+	for _, claimed := range []string{"", id} {
+		for _, cert := range []string{"original", "rotated", ""} {
+			if cert == "" {
+				delete(records.records, id)
+			} else {
+				records.records[id] = GatewayRecord{Client: CertificatePEM{Cert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte(cert)})}}
+			}
+			_, _, _, err := p.authorizeRequest(req, claimed)
+			if (err == nil) != (cert == "original") {
+				t.Fatal(claimed, cert, err)
+			}
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package forwarderbs
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"sync"
 	"time"
@@ -21,11 +22,15 @@ type AnalyticsForwarder struct {
 	drTables  map[string]DRTable
 	drMu      sync.RWMutex
 	counters  map[string]*radioCounters
+	due       []string // gateway counters awaiting queue capacity
 	startOnce sync.Once
 	cancel    func()
 	done      chan struct{}
 }
-type radioCounters struct{ up, down, emitted uint32 }
+type radioCounters struct {
+	up, down, emitted uint32
+	due               bool
+}
 
 func CreateAnalyticsForwarder(config ForwarderConfig, c *client.Client, proxy *WSProxy) *AnalyticsForwarder {
 	if config.MaxBatches < 1 {
@@ -71,6 +76,10 @@ func (f *AnalyticsForwarder) counter(key string) *radioCounters {
 		return c
 	}
 	if len(f.counters) >= f.config.MaxWSStreams {
+		f.queue.mu.Lock()
+		f.queue.capacityDrops++
+		f.queue.dropped++
+		f.queue.mu.Unlock()
 		return nil
 	}
 	c := &radioCounters{}
@@ -181,6 +190,7 @@ func (f *AnalyticsForwarder) handleJreq(gatewayKey string, raw []byte, metricsFr
 		return
 	}
 	up.Fhdr = fhdr
+	up.PhyPayload = fullPayload
 	up.Size = uint32(len(fullPayload))
 	ComputeUniqueIdUpBS(up, fullPayload)
 	if !f.config.ServerSide {
@@ -205,6 +215,7 @@ func (f *AnalyticsForwarder) handleUpdf(gatewayKey string, raw []byte, metricsFr
 		return
 	}
 	up.Fhdr = fhdr
+	up.PhyPayload = fullPayload
 	up.Size = uint32(len(fullPayload))
 	ComputeUniqueIdUpBS(up, fullPayload)
 	if !f.config.ServerSide {
@@ -229,12 +240,24 @@ func (f *AnalyticsForwarder) handlePropdf(gatewayKey string, raw []byte, metrics
 		return
 	}
 	up.Fhdr = fhdr
+	up.PhyPayload = fullPayload
 	up.Size = uint32(len(fullPayload))
 	ComputeUniqueIdUpBS(up, fullPayload)
 	if !f.config.ServerSide {
 		metricsFrame.GatewayId = f.config.GatewayId
 	}
 	metricsFrame.Uplinks = append(metricsFrame.Uplinks, up)
+}
+
+// Class A scheduling echoes this pair from the originating uplink.
+func stationContext(xtime, rctx int64) []byte {
+	if xtime == 0 {
+		return nil
+	}
+	context := make([]byte, 16)
+	binary.BigEndian.PutUint64(context, uint64(xtime))
+	binary.BigEndian.PutUint64(context[8:], uint64(rctx))
+	return context
 }
 
 func (f *AnalyticsForwarder) bsToUplink(dr int, freq int64, upinfo *UpInfo, drTable DRTable, now time.Time) *api.AnalyticsUplink {
@@ -249,8 +272,9 @@ func (f *AnalyticsForwarder) bsToUplink(dr int, freq int64, upinfo *UpInfo, drTa
 		RfChain:    0,
 	}
 	if upinfo != nil {
-		up.RxGpsTime = upinfo.Gpstime
-		up.RxFinishedTime = upinfo.Xtime
+		up.RxGpsTime = upinfo.Gpstime / 1000
+		up.GatewayContext = stationContext(upinfo.Xtime, upinfo.Rctx)
+		up.RxFinishedTime = int64(uint32(upinfo.Xtime))
 		up.Ant = []*api.AnalyticsUplinkAntenna{{
 			Antenna: 0,
 			RSSIC:   int32(upinfo.Rssi),
@@ -311,7 +335,8 @@ func (f *AnalyticsForwarder) handleDnmsg(gatewayKey string, raw []byte, metricsF
 	}
 	down := &api.AnalyticsDownlink{
 		RxWallTime: time.Now().UnixMilli(),
-		TxGpsTime:  m.Gpstime,
+		TxGpsTime:  m.Gpstime / 1000,
+		PhyPayload: rawPdu,
 		Frequency:  float32(freq) / 1e6,
 		Fhdr:       fhdr,
 		Size:       uint32(size),
@@ -335,6 +360,9 @@ func (f *AnalyticsForwarder) handleDnmsg(gatewayKey string, raw []byte, metricsF
 				},
 			}
 		}
+	}
+	if m.DC == 0 {
+		down.GatewayContext = stationContext(m.Xtime, m.Rctx)
 	}
 	ComputeUniqueIdDownBS(down, rawPdu)
 	if !f.config.ServerSide {
@@ -376,29 +404,45 @@ func drToBW(bw int) api.LoRaBW {
 func (f *AnalyticsForwarder) flushData() {
 	f.collectMu.Lock()
 	defer f.collectMu.Unlock()
-	for key, c := range f.counters {
-		if c.up == 0 && c.down == 0 && c.emitted == 0 {
-			continue
-		}
+	f.flushLocked()
+}
+func (f *AnalyticsForwarder) flushLocked() {
+	for key := range f.counters {
+		f.markDue(key)
+	}
+	f.drainDue()
+	f.queue.seal(f.stopped && len(f.due) == 0)
+}
+
+// Caller holds collectMu.
+func (f *AnalyticsForwarder) markDue(key string) {
+	if c := f.counters[key]; c != nil && !c.due {
+		c.due = true
+		f.due = append(f.due, key)
+	}
+}
+func (f *AnalyticsForwarder) drainDue() {
+	for len(f.due) > 0 {
+		key := f.due[0]
+		c := f.counters[key]
 		m := f.frame(key)
 		m.Stats = []*api.AnalyticsStat{{GwTime: time.Now().UnixMilli(), RxPackets: c.up, RxWithValidPhyCRC: c.up, RxForwarded: c.up, TxReceived: c.down, TxEmitted: c.emitted, IsGauge: f.config.GaugeStat}}
-		f.queue.add(key, m, false)
-		*c = radioCounters{}
+		if !f.queue.add(key, m, false) {
+			break
+		}
+		delete(f.counters, key)
+		f.due[0] = ""
+		f.due = f.due[1:]
 	}
-	f.queue.seal(false)
 }
 func (f *AnalyticsForwarder) hasData() bool  { return f.queue.snapshot().Batches > 0 }
 func (f *AnalyticsForwarder) queueSize() int { return f.queue.snapshot().Messages }
 func (f *AnalyticsForwarder) StartAndWait()  { f.Start(); <-f.done }
 func (f *AnalyticsForwarder) OnSessionClosed(key string) {
 	f.collectMu.Lock()
-	if c := f.counters[key]; c != nil && (c.up != 0 || c.down != 0 || c.emitted != 0) {
-		m := f.frame(key)
-		m.Stats = []*api.AnalyticsStat{{GwTime: time.Now().UnixMilli(), RxPackets: c.up, RxWithValidPhyCRC: c.up, RxForwarded: c.up, TxReceived: c.down, TxEmitted: c.emitted, IsGauge: f.config.GaugeStat}}
-		f.queue.add(key, m, false)
-		f.queue.seal(false)
-	}
-	delete(f.counters, key)
+	f.markDue(key)
+	f.drainDue()
+	f.queue.seal(false)
 	f.collectMu.Unlock()
 	f.drMu.Lock()
 	delete(f.drTables, key)

@@ -71,3 +71,14 @@ func TestDownlinkDataRatePresence(t *testing.T) {
 		t.Fatal("FSK encoded a DR index as bitrate")
 	}
 }
+
+func TestStationPayloadAndTiming(t *testing.T) {
+	f := CreateAnalyticsForwarder(defaultConf, nil, nil)
+	m := f.frame("0102030405060708")
+	f.handlePropdf("0102030405060708", []byte(`{"FRMPayload":"e00102","Freq":868100000,"upinfo":{"rctx":2,"xtime":4294967303,"gpstime":1479171618000123}}`), m)
+	f.handleDnmsg("0102030405060708", []byte(`{"pdu":"600102030400000001aabbccdd","RX1Freq":868100000,"xtime":4294967303,"rctx":2}`), m)
+	up, down := m.Uplinks[0], m.Downlinks[0]
+	if hex.EncodeToString(up.PhyPayload) != "e00102" || hex.EncodeToString(down.PhyPayload) != "600102030400000001aabbccdd" || up.RxGpsTime != 1479171618000 || up.RxFinishedTime != 7 || len(up.GatewayContext) != 16 || !bytes.Equal(up.GatewayContext, down.GatewayContext) || down.TxTime != 0 {
+		t.Fatal(up, down)
+	}
+}

@@ -154,3 +154,48 @@ func TestSenderShutdownCancelsBlockedPush(t *testing.T) {
 		t.Fatal("shutdown exceeded deadline allowance")
 	}
 }
+
+func TestPendingGatewayStatsDrainAcrossBatches(t *testing.T) {
+	c := defaultConf
+	c.MaxWSStreams = 3
+	c.MaxBatches = 2
+	f := CreateAnalyticsForwarder(c, nil, nil)
+	keys := []string{"0000000000000001", "0000000000000002", "0000000000000003"}
+	for _, key := range keys {
+		f.counter(key).up = 5
+	}
+	f.flushData()
+	if len(f.due) != 1 {
+		t.Fatalf("pending: %v", f.due)
+	}
+	deferred := f.due[0]
+	f.counter(deferred).up++
+	f.OnSessionClosed(deferred)
+	seen := map[string]uint32{}
+	for i := 0; i < 3; i++ {
+		item, _ := f.queue.next()
+		if item == nil {
+			t.Fatal("missing snapshot")
+		}
+		f.queue.complete(item, status.Error(codes.Unavailable, "retry"))
+		again, _ := f.queue.next()
+		if again != item {
+			t.Fatal("retry changed snapshot")
+		}
+		seen[item.key] += item.data.Stats[0].RxPackets
+		f.queue.complete(item, nil)
+		f.drainDue()
+	}
+	for _, key := range keys {
+		want := uint32(5)
+		if key == deferred {
+			want++
+		}
+		if seen[key] != want {
+			t.Fatalf("%v", seen)
+		}
+	}
+	if f.DeliveryStats().DroppedMessages != 0 {
+		t.Fatal("deferred stats counted as dropped")
+	}
+}

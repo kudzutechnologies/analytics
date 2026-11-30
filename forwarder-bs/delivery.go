@@ -63,7 +63,8 @@ func (q *deliveryQueue) add(key string, m *api.AnalyticsMetrics, evict bool) boo
 		} else {
 			q.oversizeDrops += uint64(n)
 		}
-		return false
+		// Deferred statistics only retry temporary capacity pressure.
+		return !evict
 	}
 	for {
 		var tail *queuedMetrics
@@ -86,7 +87,7 @@ func (q *deliveryQueue) add(key string, m *api.AnalyticsMetrics, evict bool) boo
 			tail.bytes += b
 			tail.messages += n
 			q.bytes += b
-			if tail.messages >= q.maxMessages {
+			if len(m.Stats) > 0 || tail.messages >= q.maxMessages {
 				tail.sealed = true
 			}
 			q.notify()
@@ -95,13 +96,16 @@ func (q *deliveryQueue) add(key string, m *api.AnalyticsMetrics, evict bool) boo
 		index := -1
 		if evict {
 			for i, item := range q.items {
-				if !item.inFlight {
+				if !item.inFlight && len(item.data.Stats) == 0 {
 					index = i
 					break
 				}
 			}
 		}
 		if index < 0 {
+			if !evict {
+				return false
+			}
 			q.dropped += uint64(n)
 			q.capacityDrops += uint64(n)
 			return false
@@ -187,9 +191,9 @@ func (f *AnalyticsForwarder) Stop(ctx context.Context) bool {
 	f.Start()
 	f.collectMu.Lock()
 	f.stopped = true
+	f.flushLocked()
 	f.collectMu.Unlock()
-	f.flushData()
-	f.queue.seal(true)
+
 	select {
 	case <-f.done:
 	case <-ctx.Done():
@@ -197,7 +201,9 @@ func (f *AnalyticsForwarder) Stop(ctx context.Context) bool {
 		<-f.done
 	}
 	f.cancel()
-	return f.queue.snapshot().Batches == 0
+	f.collectMu.Lock()
+	defer f.collectMu.Unlock()
+	return len(f.counters) == 0 && f.queue.snapshot().Batches == 0
 }
 func (f *AnalyticsForwarder) DeliveryStats() DeliveryStats { return f.queue.snapshot() }
 func (f *AnalyticsForwarder) sendLoop(ctx context.Context) {
@@ -254,6 +260,11 @@ func (f *AnalyticsForwarder) sendLoop(ctx context.Context) {
 			}
 			connected = true
 		}
+		select {
+		case <-ticker.C:
+			f.flushData()
+		default:
+		}
 		item, finished := f.queue.next()
 		if finished {
 			return
@@ -271,7 +282,13 @@ func (f *AnalyticsForwarder) sendLoop(ctx context.Context) {
 		attempt, cancel := context.WithTimeout(ctx, time.Duration(f.config.RequestTimeout)*time.Second)
 		err := f.backend.PushMetricsOnce(attempt, item.data)
 		cancel()
+		f.collectMu.Lock()
 		f.queue.complete(item, err)
+		f.drainDue()
+		if f.stopped && len(f.due) == 0 {
+			f.queue.seal(true)
+		}
+		f.collectMu.Unlock()
 		if err != nil {
 			if ctx.Err() == nil {
 				instanceLogger(f.config.Logger).Warnf("analytics push failed status=%s retry_seconds=%d", status.Code(err), int(backoff/time.Second))

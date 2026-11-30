@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -287,7 +288,18 @@ func (p *WSProxy) authorizeRequest(req *http.Request, claimed string) (string, c
 		return "", nil, nil, e
 	}
 	if s := p.config.CertStore; s != nil && s.Persistence != nil {
-		_, e = s.Persistence.Load(req.Context(), id)
+		record, e := s.Persistence.Load(req.Context(), id)
+		if p.config.liveAuthorizations {
+			if e != nil {
+				return "", nil, nil, e
+			}
+			if req.TLS != nil && len(req.TLS.PeerCertificates) > 0 {
+				leaf, _ := pem.Decode(record.Client.Cert)
+				if leaf == nil || leaf.Type != "CERTIFICATE" || !bytes.Equal(leaf.Bytes, req.TLS.PeerCertificates[0].Raw) {
+					return "", nil, nil, errors.New("gateway certificate changed")
+				}
+			}
+		}
 		if e != nil && !errors.Is(e, ErrNotFound) {
 			return "", nil, nil, e
 		}
