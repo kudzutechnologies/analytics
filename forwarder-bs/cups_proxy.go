@@ -198,21 +198,16 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		reject(400, "invalid router")
 		return
 	}
-	id, life, registry, err := p.authorizeRequest(r, claimed)
+	var admitted GatewayRecord
+	id, life, registry, err := p.admitRequest(r, claimed, &admitted)
 	if err != nil {
 		id = "?"
 		reject(403, "gateway authorization rejected")
 		return
 	}
 	store := p.config.CertStore
-	var admitted GatewayRecord
 	var issued *tls.Certificate
 	if p.config.liveAuthorizations {
-		admitted, err = store.Persistence.Load(life, id)
-		if err != nil {
-			reject(403, "gateway credentials unavailable")
-			return
-		}
 		pair, e := tls.X509KeyPair(admitted.Client.Cert, admitted.Client.Key)
 		if e != nil {
 			reject(403, "gateway credentials unavailable")
@@ -225,7 +220,10 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		issued = &pair
 	}
-	state := store.cupsState(id)
+	state := admitted.State
+	if issued == nil {
+		state = store.cupsState(id)
+	}
 	base, err := url.Parse(p.config.ConnectURI)
 	if err != nil {
 		reject(502, "invalid upstream")
@@ -254,7 +252,10 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		tcURI = p.config.ConnectDataURI
 	}
 	outgoing.TcURI = &tcURI
-	cupsCRC, tcCRC := store.upstreamCRC(id), store.upstreamCRC(id+"_tc")
+	cupsCRC, tcCRC := credentialCRC(admitted.CUPS), credentialCRC(admitted.TC)
+	if issued == nil {
+		cupsCRC, tcCRC = store.upstreamCRC(id), store.upstreamCRC(id+"_tc")
+	}
 	outgoing.CupsCRC = &cupsCRC
 	outgoing.TcCRC = &tcCRC
 	instanceLogger(p.config.Logger).Infof("%sCUPS upstream request origin=%s cups_crc=%08x tc_crc=%08x",
@@ -264,7 +265,14 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		reject(400, "invalid CUPS body")
 		return
 	}
-	conf, err := p.gatewayDialer(id, "cups", false)
+	var conf *tls.Config
+	var headers http.Header
+	if issued == nil {
+		conf, err = p.gatewayDialer(id, "cups", false)
+		headers = p.upstreamHeaders(registry, id, "cups", r.Header)
+	} else {
+		conf, headers, err = p.cupsConnection(admitted, issued, registry.gateways[id].cupsAuth)
+	}
 	if err != nil {
 		reject(502, "upstream TLS configuration failed")
 		return
@@ -279,7 +287,7 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		reject(502, "invalid upstream request")
 		return
 	}
-	request.Header = p.upstreamHeaders(registry, id, "cups", r.Header)
+	request.Header = headers
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept-Encoding", "identity")
 	response, err := client.Do(request)
@@ -412,4 +420,45 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	instanceLogger(p.config.Logger).Infof("%sCUPS response sent cups_uri_updated=%t tc_uri_updated=%t cups_credential_bytes=%d tc_credential_bytes=%d",
 		gatewayLogPrefix(id), cupsURI != "", tcUpdate != "", len(cupsCred), len(tcCred))
+}
+
+func (p *WSProxy) cupsConnection(record GatewayRecord, issued *tls.Certificate, authorization string) (*tls.Config, http.Header, error) {
+	var cert *tls.Certificate
+	if p.config.CertsUpstreamClientCert {
+		cert = issued
+	}
+	var ca *x509.Certificate
+	if len(record.CUPS) > 0 {
+		trust, der, key, token, err := decodeCredential(record.CUPS)
+		if err != nil {
+			return nil, nil, err
+		}
+		ca, err = x509.ParseCertificate(trust)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(der) > 0 {
+			pair, err := tls.X509KeyPair(pemCertificate(der), pemEncodeKey(key))
+			if err != nil {
+				return nil, nil, err
+			}
+			cert = &pair
+		}
+		authorization = token
+		if token != "" && !strings.Contains(token, " ") {
+			authorization = "Bearer " + token
+		}
+	}
+	dialer, err := p.config.dialerFor(cert, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ca != nil {
+		dialer.TLSClientConfig.RootCAs.AddCert(ca)
+	}
+	headers := make(http.Header)
+	if authorization != "" {
+		headers.Set("Authorization", authorization)
+	}
+	return dialer.TLSClientConfig, headers, nil
 }

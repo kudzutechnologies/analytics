@@ -279,6 +279,9 @@ func (r *gatewayRegistry) authorize(req *http.Request, claimed string, store *Ce
 
 // admission snapshots immutable credentials. Its lifetime ends on rotation or revocation.
 func (p *WSProxy) authorizeRequest(req *http.Request, claimed string) (string, context.Context, *gatewayRegistry, error) {
+	return p.admitRequest(req, claimed, nil)
+}
+func (p *WSProxy) admitRequest(req *http.Request, claimed string, snapshot *GatewayRecord) (string, context.Context, *gatewayRegistry, error) {
 	p.authMu.RLock()
 	registry := p.auth
 	p.authMu.RUnlock()
@@ -290,6 +293,9 @@ func (p *WSProxy) authorizeRequest(req *http.Request, claimed string) (string, c
 	if s := p.config.CertStore; s != nil && s.Persistence != nil {
 		record, e := s.Persistence.Load(req.Context(), id)
 		if p.config.liveAuthorizations {
+			if snapshot != nil {
+				*snapshot = record
+			}
 			if e != nil {
 				return "", nil, nil, e
 			}

@@ -135,6 +135,9 @@ func (s *CertStore) upstreamCRC(id string) uint32 {
 	if err != nil {
 		return 0
 	}
+	return credentialCRC(blob)
+}
+func credentialCRC(blob []byte) uint32 {
 	trust, cert, key, token, err := decodeCredential(blob)
 	if err != nil {
 		return 0
