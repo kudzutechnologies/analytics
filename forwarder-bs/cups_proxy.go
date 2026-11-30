@@ -271,7 +271,7 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		conf, err = p.gatewayDialer(id, "cups", false)
 		headers = p.upstreamHeaders(registry, id, "cups", r.Header)
 	} else {
-		conf, headers, err = p.cupsConnection(admitted, issued, registry.gateways[id].cupsAuth)
+		conf, headers, err = p.recordConnection(admitted.CUPS, issued, registry.gateways[id].cupsAuth, false)
 	}
 	if err != nil {
 		reject(502, "upstream TLS configuration failed")
@@ -422,14 +422,14 @@ func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		gatewayLogPrefix(id), cupsURI != "", tcUpdate != "", len(cupsCred), len(tcCred))
 }
 
-func (p *WSProxy) cupsConnection(record GatewayRecord, issued *tls.Certificate, authorization string) (*tls.Config, http.Header, error) {
+func (p *WSProxy) recordConnection(blob []byte, issued *tls.Certificate, authorization string, data bool) (*tls.Config, http.Header, error) {
 	var cert *tls.Certificate
 	if p.config.CertsUpstreamClientCert {
 		cert = issued
 	}
 	var ca *x509.Certificate
-	if len(record.CUPS) > 0 {
-		trust, der, key, token, err := decodeCredential(record.CUPS)
+	if len(blob) > 0 {
+		trust, der, key, token, err := decodeCredential(blob)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -449,7 +449,7 @@ func (p *WSProxy) cupsConnection(record GatewayRecord, issued *tls.Certificate, 
 			authorization = "Bearer " + token
 		}
 	}
-	dialer, err := p.config.dialerFor(cert, false)
+	dialer, err := p.config.dialerFor(cert, data)
 	if err != nil {
 		return nil, nil, err
 	}

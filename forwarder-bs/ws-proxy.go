@@ -365,13 +365,17 @@ var errLNSProvisioningPending = errors.New("upstream LNS provisioning pending")
 
 // In managed mode connect-uri is the CUPS bootstrap origin. It must not stand
 // in for an LNS URI when CUPS has not provided one yet.
-func (p *WSProxyConfig) dataURIForGateway(gatewayID string) (string, error) {
+func (p *WSProxyConfig) dataURIForGateway(gatewayID string, record GatewayRecord) (string, error) {
 	if p.CUPSMode == "managed" {
 		if p.ConnectDataURI != "" {
 			return p.dataURI()
 		}
 		if p.CertStore != nil {
-			if tc := p.CertStore.cupsState(gatewayID).TcURI; tc != "" {
+			tc := record.State.TcURI
+			if !p.liveAuthorizations {
+				tc = p.CertStore.cupsState(gatewayID).TcURI
+			}
+			if tc != "" {
 				config := *p
 				config.ConnectURI = tc
 				return config.dataURI()
@@ -472,6 +476,25 @@ func (p *WSProxy) Start() error {
 	return p.server.ListenAndServe()
 }
 
+func (p *WSProxy) tcConnection(id string, record GatewayRecord, registry *gatewayRegistry, incoming http.Header, data bool) (*tls.Config, http.Header, error) {
+	if !p.config.liveAuthorizations {
+		conf, err := p.gatewayDialer(id, "tc", data)
+		if err != nil {
+			return nil, nil, err
+		}
+		return conf, p.upstreamHeaders(registry, id, "tc", incoming), nil
+	}
+	var issued *tls.Certificate
+	if p.config.CertsUpstreamClientCert {
+		cert, err := tls.X509KeyPair(record.Client.Cert, record.Client.Key)
+		if err != nil {
+			return nil, nil, err
+		}
+		issued = &cert
+	}
+	return p.recordConnection(record.TC, issued, registry.gateways[id].tcAuth, data)
+}
+
 // handleRouterInfo handles the discovery phase: forward request to LNS, rewrite uri in response to point to proxy.
 func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 	if !p.admit(w) {
@@ -495,7 +518,8 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 		_ = gateway.WriteJSON(map[string]string{"error": "invalid router identity"})
 		return
 	}
-	id, life, registry, err := p.authorizeRequest(r, req.Router)
+	var snapshot GatewayRecord
+	id, life, registry, err := p.admitRequest(r, req.Router, &snapshot)
 	if err != nil {
 		instanceLogger(p.config.Logger).Warn("LNS discovery gateway authorization rejected")
 		_ = gateway.WriteJSON(map[string]string{"error": "gateway authorization rejected"})
@@ -505,7 +529,7 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 	if discovery == "" {
 		base := p.config.ConnectURI
 		if p.config.CUPSMode == "managed" {
-			base, err = p.config.dataURIForGateway(id)
+			base, err = p.config.dataURIForGateway(id, snapshot)
 			if err != nil {
 				instanceLogger(p.config.Logger).Warnf("%sLNS discovery waiting for upstream CUPS provisioning", gatewayLogPrefix(id))
 				_ = gateway.WriteJSON(map[string]string{"error": errLNSProvisioningPending.Error()})
@@ -527,7 +551,7 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 		u.RawQuery = ""
 		discovery = u.String()
 	}
-	tlsConfig, err := p.gatewayDialer(id, "tc", false)
+	tlsConfig, headers, err := p.tcConnection(id, snapshot, registry, r.Header, false)
 	if err != nil {
 		instanceLogger(p.config.Logger).Warnf("%sLNS discovery TLS configuration failed", gatewayLogPrefix(id))
 		return
@@ -539,12 +563,12 @@ func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(life, wsHandshakeTimeout)
 	defer cancel()
 	instanceLogger(p.config.Logger).Infof("%sLNS discovery connecting origin=%s", gatewayLogPrefix(id), upstreamLogOrigin(discovery))
-	upstream, err := p.config.dialContextWithRedirects(ctx, dialer, discovery, p.upstreamHeaders(registry, id, "tc", r.Header))
+	upstream, err := p.config.dialContextWithRedirects(ctx, dialer, discovery, headers)
 	if err != nil {
 		var handshake *upstreamHandshakeError
 		if errors.As(err, &handshake) && handshake.status == http.StatusNotFound {
 			if p.config.CUPSMode == "managed" {
-				if _, e := p.config.dataURIForGateway(id); e != nil {
+				if _, e := p.config.dataURIForGateway(id, snapshot); e != nil {
 					instanceLogger(p.config.Logger).Warnf("%sLNS discovery HTTP 404 without an assigned data endpoint", gatewayLogPrefix(id))
 					_ = gateway.WriteJSON(map[string]string{"error": errLNSProvisioningPending.Error()})
 					return
@@ -623,7 +647,8 @@ func (p *WSProxy) handleDataConnection(w http.ResponseWriter, r *http.Request) {
 		p.handleHTTPProxy(w, r)
 		return
 	}
-	id, life, registry, err := p.authorizeRequest(r, r.URL.Query().Get("router"))
+	var snapshot GatewayRecord
+	id, life, registry, err := p.admitRequest(r, r.URL.Query().Get("router"), &snapshot)
 	if err != nil {
 		instanceLogger(p.config.Logger).Warn("LNS data gateway authorization rejected")
 		http.Error(w, "gateway authorization rejected", http.StatusForbidden)
@@ -643,7 +668,7 @@ func (p *WSProxy) handleDataConnection(w http.ResponseWriter, r *http.Request) {
 	p.routesMu.Unlock()
 	if uri == "" {
 		if p.config.CUPSMode == "managed" {
-			uri, err = p.config.dataURIForGateway(id)
+			uri, err = p.config.dataURIForGateway(id, snapshot)
 		} else {
 			uri, err = p.config.dataURI()
 		}
@@ -658,7 +683,7 @@ func (p *WSProxy) handleDataConnection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	uri = appendRouterQuery(uri, gatewayIDToEUIFormat(id))
-	tlsConfig, err := p.gatewayDialer(id, "tc", true)
+	tlsConfig, headers, err := p.tcConnection(id, snapshot, registry, r.Header, true)
 	dialer := &websocket.Dialer{HandshakeTimeout: wsHandshakeTimeout, TLSClientConfig: tlsConfig}
 	if err != nil {
 		instanceLogger(p.config.Logger).Warnf("%sLNS data TLS configuration failed", gatewayLogPrefix(id))
@@ -673,7 +698,7 @@ func (p *WSProxy) handleDataConnection(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(life, wsHandshakeTimeout)
 	defer cancel()
 	instanceLogger(p.config.Logger).Infof("%sLNS data connecting origin=%s", gatewayLogPrefix(id), upstreamLogOrigin(uri))
-	upstream, err := p.config.dialContextWithRedirects(ctx, dialer, uri, p.upstreamHeaders(registry, id, "tc", r.Header))
+	upstream, err := p.config.dialContextWithRedirects(ctx, dialer, uri, headers)
 	if err != nil {
 		instanceLogger(p.config.Logger).Warnf("%sLNS data connection failed reason=%s", gatewayLogPrefix(id), upstreamFailureReason(err))
 		http.Error(w, "upstream handshake failed", 502)

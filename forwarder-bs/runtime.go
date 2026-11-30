@@ -8,6 +8,7 @@ import (
 	"github.com/kudzutechnologies/analytics/api"
 	"github.com/kudzutechnologies/analytics/client"
 	log "github.com/sirupsen/logrus"
+	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -158,6 +159,10 @@ func New(c ForwarderConfig, d Dependencies) (*Forwarder, error) {
 	proxy.SetEvents(a)
 	return &Forwarder{proxy: proxy, analytics: a, config: c, done: make(chan struct{}), debugFile: debugFile}, nil
 }
+
+// Serve accepts connections on an embedded listener with the forwarder's HTTP policies.
+func (f *Forwarder) Serve(l net.Listener) error { return f.proxy.server.Serve(l) }
+
 func (f *Forwarder) Handler() http.Handler  { return f.proxy.Handler() }
 func (f *Forwarder) TLSConfig() *tls.Config { return f.proxy.TLSConfig() }
 func (f *Forwarder) Start(ctx context.Context) error {
