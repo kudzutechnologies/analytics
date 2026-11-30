@@ -44,6 +44,7 @@ type WSProxyEvents interface {
 
 // WSProxyConfig holds configuration for the WebSocket proxy.
 type WSProxyConfig struct {
+	liveAuthorizations       bool
 	Logger                   log.FieldLogger
 	ListenCertificate        *tls.Certificate
 	UpstreamCAPEM, DataCAPEM []byte
@@ -88,7 +89,8 @@ type WSProxy struct {
 	root      context.Context
 	cancel    context.CancelFunc
 
-	auth *gatewayRegistry
+	authMu sync.RWMutex
+	auth   *gatewayRegistry
 
 	config   *WSProxyConfig
 	server   *http.Server
@@ -395,7 +397,9 @@ func NewWSProxy(config *WSProxyConfig) (*WSProxy, error) {
 	var registry *gatewayRegistry
 	if config.ProxyMode == "shared" {
 		var err error
-		if config.GatewayAuthorizations != nil {
+		if config.liveAuthorizations && len(config.GatewayAuthorizations) == 0 {
+			registry = &gatewayRegistry{}
+		} else if config.GatewayAuthorizations != nil {
 			registry, err = registryFromRecords(config.GatewayAuthorizations)
 		} else {
 			registry, err = loadGatewayRegistry(config.GatewayAuthFile)
@@ -469,6 +473,8 @@ func (p *WSProxy) Start() error {
 
 // handleRouterInfo handles the discovery phase: forward request to LNS, rewrite uri in response to point to proxy.
 func (p *WSProxy) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
+	p.authMu.RLock()
+	defer p.authMu.RUnlock()
 	if !p.admit(w) {
 		return
 	}
@@ -614,6 +620,13 @@ func (p *WSProxy) handleDataConnection(w http.ResponseWriter, r *http.Request) {
 		p.handleHTTPProxy(w, r)
 		return
 	}
+	p.authMu.RLock()
+	handshake := true
+	defer func() {
+		if handshake {
+			p.authMu.RUnlock()
+		}
+	}()
 	id, err := p.authorize(r, r.URL.Query().Get("router"))
 	if err != nil {
 		instanceLogger(p.config.Logger).Warn("LNS data gateway authorization rejected")
@@ -688,6 +701,8 @@ func (p *WSProxy) handleDataConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	instanceLogger(p.config.Logger).Infof("%sLNS data connected origin=%s", gatewayLogPrefix(id), upstreamLogOrigin(uri))
+	handshake = false
+	p.authMu.RUnlock()
 	// Admission limits pending handshakes, not the lifetime of established sessions.
 	p.release()
 	released = true

@@ -163,6 +163,8 @@ func (p *WSProxy) validateManagedCUPS() error {
 	return err
 }
 func (p *WSProxy) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
+	p.authMu.RLock()
+	defer p.authMu.RUnlock()
 	if p.config.CUPSMode != "managed" || r.Method != http.MethodPost || r.URL.Path != "/update-info" {
 		http.NotFound(w, r)
 		return

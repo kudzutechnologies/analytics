@@ -24,9 +24,11 @@ type AnalyticsTransport interface {
 	Disconnect() error
 }
 type Dependencies struct {
-	Persistence GatewayPersistence
-	Analytics   AnalyticsTransport
-	Logger      log.FieldLogger
+	// LiveAuthorizations enables a replaceable, initially empty shared gateway registry.
+	LiveAuthorizations bool
+	Persistence        GatewayPersistence
+	Analytics          AnalyticsTransport
+	Logger             log.FieldLogger
 }
 type Forwarder struct {
 	proxy       *WSProxy
@@ -42,6 +44,14 @@ type Forwarder struct {
 func New(c ForwarderConfig, d Dependencies) (*Forwarder, error) {
 	if d.Logger != nil {
 		c.Logger = d.Logger
+	}
+	if d.LiveAuthorizations {
+		if c.ProxyMode != "shared" || c.GatewayAuthFile != "" {
+			return nil, fmt.Errorf("live authorization requires shared mode with inline credentials")
+		}
+		if c.GatewayAuthorizations == nil {
+			c.GatewayAuthorizations = []GatewayAuthorization{}
+		}
 	}
 	check := c
 	if d.Analytics != nil {
@@ -103,6 +113,7 @@ func New(c ForwarderConfig, d Dependencies) (*Forwarder, error) {
 		CertsUpstreamClientCert:  c.CertsUpstreamClientCert,
 		Verbose:                  c.Verbose,
 	}
+	proxyConfig.liveAuthorizations = d.LiveAuthorizations
 	proxyConfig.Logger = c.Logger
 	proxyConfig.GatewayAuthorizations = c.GatewayAuthorizations
 	proxyConfig.UpstreamCAPEM = c.ConnectTLSCAPEM

@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 )
@@ -287,6 +289,9 @@ func (p *WSProxy) authorize(req *http.Request, claimed string) (string, error) {
 }
 func (p *WSProxy) authorizeIdentity(req *http.Request, claimed string) (string, error) {
 	if p.auth != nil {
+		if p.config.liveAuthorizations {
+			return p.auth.authorize(req, claimed, nil)
+		}
 		return p.auth.authorize(req, claimed, p.config.CertStore)
 	}
 	if claimed == "" {
@@ -390,11 +395,13 @@ func registryFromRecords(records []GatewayAuthorization) (*gatewayRegistry, erro
 			if e != nil || len(b) != 32 {
 				return nil, fmt.Errorf("invalid pin")
 			}
+			a.Pins = append(a.Pins, pin)
 			if r.pins[pin] != "" {
 				return nil, fmt.Errorf("duplicate pin")
 			}
 			r.pins[pin] = id
 		}
+		sort.Strings(a.Pins)
 		if v.IngressToken != "" {
 			a.hasToken = true
 			a.digest = sha256.Sum256([]byte(v.IngressToken))
@@ -455,4 +462,34 @@ func registerGatewayBootstrap(path string, b GatewayBootstrap) error {
 		return fmt.Errorf("authorization manifest exceeds 1 MiB")
 	}
 	return atomicCredentialWrite(path, raw)
+}
+
+// ReplaceGatewayAuthorizations atomically installs credentials and disconnects affected sessions.
+// The caller must opt into LiveAuthorizations when constructing the forwarder.
+func (f *Forwarder) ReplaceGatewayAuthorizations(records []GatewayAuthorization) error {
+	p := f.proxy
+	if !p.config.liveAuthorizations {
+		return errors.New("live authorization is disabled")
+	}
+	next := &gatewayRegistry{}
+	if len(records) > 0 {
+		var err error
+		next, err = registryFromRecords(records)
+		if err != nil {
+			return err
+		}
+	}
+	p.authMu.Lock()
+	defer p.authMu.Unlock()
+	old := p.auth
+	p.auth = next
+	for id, entry := range old.gateways {
+		if !reflect.DeepEqual(entry, next.gateways[id]) {
+			p.setRoute(id, "")
+			if s, ok := p.sessions.Get(id); ok {
+				s.close()
+			}
+		}
+	}
+	return nil
 }
